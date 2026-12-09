@@ -1,0 +1,99 @@
+<#
+.SYNOPSIS
+    Audits TLS 1.3 and HTTP/3 settings for domains listed in an input file.
+.DESCRIPTION
+    Reads a domain list (txt or csv), queries Cloudflare for zone IDs and settings,
+    and exports the audit results to a CSV report.
+#>
+
+[CmdletBinding()]
+param (
+    [Parameter(Mandatory = $false)]
+    [string]$InputFile = "domains.txt",
+
+    [Parameter(Mandatory = $false)]
+    [string]$OutputFile = "domain_tls_http3_audit.csv",
+
+    [Parameter(Mandatory = $false)]
+    [string]$ApiToken = "" # Needs Zone.Zone (Read) and Zone.Zone Settings (Read)
+)
+
+$BaseUrl = "https://api.cloudflare.com/client/v4"
+$Headers = @{
+    "Authorization" = "Bearer $ApiToken"
+    "Content-Type"  = "application/json"
+}
+
+if ($ApiToken -eq "YOUR_CLOUDFLARE_API_TOKEN") {
+    Write-Error "Please update `$ApiToken with your Cloudflare API token."
+    exit 1
+}
+
+if (-not (Test-Path $InputFile)) {
+    Write-Error "Input file not found: $InputFile"
+    exit 1
+}
+
+# Ingest and sanitize domain list (strips whitespace, removes empty lines, dedupes)
+$domains = Get-Content -Path $InputFile |
+    ForEach-Object { $_.Trim() } |
+    Where-Object { $_ -ne "" -and -not $_.StartsWith("#") } |
+    Select-Object -Unique
+
+Write-Host "[*] Ingested $($domains.Count) unique domain(s) from $InputFile" -ForegroundColor Cyan
+
+$results = [System.Collections.Generic.List[PSCustomObject]]::new()
+
+foreach ($domain in $domains) {
+    # 1. Lookup Zone ID by domain name
+    $lookupUrl = "$BaseUrl/zones?name=$domain&status=active"
+    try {
+        $zoneResp = Invoke-RestMethod -Uri $lookupUrl -Method Get -Headers $Headers -ErrorAction Stop
+        if (-not $zoneResp.result -or $zoneResp.result.Count -eq 0) {
+            Write-Host ("{0,-35} | NOT FOUND IN CLOUDFLARE ACCOUNT" -f $domain) -ForegroundColor Red
+            $results.Add([PSCustomObject]@{
+                Domain        = $domain
+                ZoneID        = "N/A"
+                TLS_1_3       = "Zone Not Found"
+                HTTP_3_QUIC   = "Zone Not Found"
+                Both_Enabled  = "No"
+            })
+            continue
+        }
+        $zoneId = $zoneResp.result[0].id
+    }
+    catch {
+        Write-Warning "API lookup failed for $domain : $($_.Exception.Message)"
+        continue
+    }
+
+    # 2. Fetch TLS 1.3 status
+    $tlsVal = try {
+        (Invoke-RestMethod -Uri "$BaseUrl/zones/$zoneId/settings/tls_1_3" -Method Get -Headers $Headers -ErrorAction Stop).result.value
+    } catch { "Error" }
+
+    # 3. Fetch HTTP/3 status
+    $http3Val = try {
+        (Invoke-RestMethod -Uri "$BaseUrl/zones/$zoneId/settings/http3" -Method Get -Headers $Headers -ErrorAction Stop).result.value
+    } catch { "Error" }
+
+    $isTls13On = $tlsVal -in @("on", "zrt")
+    $isHttp3On = $http3Val -eq "on"
+
+    $record = [PSCustomObject]@{
+        Domain        = $domain
+        ZoneID        = $zoneId
+        TLS_1_3       = if ($isTls13On) { "Enabled ($tlsVal)" } else { "Disabled ($tlsVal)" }
+        HTTP_3_QUIC   = if ($isHttp3On) { "Enabled" } else { "Disabled ($http3Val)" }
+        Both_Enabled  = if ($isTls13On -and $isHttp3On) { "Yes" } else { "No" }
+    }
+
+    $results.Add($record)
+
+    $color = if ($isTls13On -and $isHttp3On) { "Green" } else { "Yellow" }
+    Write-Host ("{0,-35} | TLS 1.3: {1,-14} | HTTP/3: {2,-10}" -f $domain, $record.TLS_1_3, $record.HTTP_3_QUIC) -ForegroundColor $color
+}
+
+# Export results to CSV
+$results | Export-Csv -Path $OutputFile -NoTypeInformation -Encoding utf8
+Write-Host "`n[+] Audit complete! Saved report to: $OutputFile" -ForegroundColor Green
