@@ -1,0 +1,106 @@
+<#
+.SYNOPSIS
+    Enables TLS 1.3 and HTTP/3 (QUIC) for domains listed in an input file.
+#>
+
+[CmdletBinding()]
+param (
+    [Parameter(Mandatory = $false)]
+    [string]$InputFile = "domains.txt",
+
+    [Parameter(Mandatory = $false)]
+    [string]$OutputFile = "enable_tls_http3_results.csv",
+
+    [Parameter(Mandatory = $false)]
+    [string]$ApiToken = ""
+)
+
+$BaseUrl = "https://api.cloudflare.com/client/v4"
+$Headers = @{
+    "Authorization" = "Bearer $ApiToken"
+    "Content-Type"  = "application/json"
+}
+
+if ($ApiToken -eq "YOUR_CLOUDFLARE_API_TOKEN") {
+    Write-Error "Please update `$ApiToken with your Cloudflare API token."
+    exit 1
+}
+
+if (-not (Test-Path $InputFile)) {
+    Write-Error "Input file not found: $InputFile"
+    exit 1
+}
+
+$domains = Get-Content -Path $InputFile |
+    ForEach-Object { $_.Trim() } |
+    Where-Object { $_ -ne "" -and -not $_.StartsWith("#") } |
+    Select-Object -Unique
+
+Write-Host "[*] Processing $($domains.Count) domain(s) for TLS 1.3 & HTTP/3 enablement..." -ForegroundColor Cyan
+
+$results = [System.Collections.Generic.List[PSCustomObject]]::new()
+
+foreach ($domain in $domains) {
+    # 1. Lookup Zone ID
+    $lookupUrl = "$BaseUrl/zones?name=$domain&status=active"
+    try {
+        $zoneResp = Invoke-RestMethod -Uri $lookupUrl -Method Get -Headers $Headers -ErrorAction Stop
+        if (-not $zoneResp.result -or $zoneResp.result.Count -eq 0) {
+            Write-Host ("{0,-35} | NOT FOUND IN CLOUDFLARE" -f $domain) -ForegroundColor Red
+            $results.Add([PSCustomObject]@{
+                Domain         = $domain
+                ZoneID         = "N/A"
+                TLS_1_3_Status = "Not Found"
+                HTTP3_Status   = "Not Found"
+                Result         = "Failed (Missing Zone)"
+            })
+            continue
+        }
+        $zoneId = $zoneResp.result[0].id
+    }
+    catch {
+        Write-Warning "Lookup failed for $domain : $($_.Exception.Message)"
+        continue
+    }
+
+    # 2. Enable TLS 1.3 (Must be on before HTTP/3)
+    $patchBody = @{ value = "on" } | ConvertTo-Json
+    $tlsStatus = "Failed"
+    try {
+        $tlsPatch = Invoke-RestMethod -Uri "$BaseUrl/zones/$zoneId/settings/tls_1_3" -Method Patch -Headers $Headers -Body $patchBody -ErrorAction Stop
+        if ($tlsPatch.success) {
+            $tlsStatus = "Enabled"
+        }
+    }
+    catch {
+        $tlsStatus = "Error: $($_.Exception.Message)"
+    }
+
+    # 3. Enable HTTP/3 (QUIC)
+    $http3Status = "Failed"
+    try {
+        $http3Patch = Invoke-RestMethod -Uri "$BaseUrl/zones/$zoneId/settings/http3" -Method Patch -Headers $Headers -Body $patchBody -ErrorAction Stop
+        if ($http3Patch.success) {
+            $http3Status = "Enabled"
+        }
+    }
+    catch {
+        $http3Status = "Error: $($_.Exception.Message)"
+    }
+
+    $overallSuccess = ($tlsStatus -eq "Enabled" -and $http3Status -eq "Enabled")
+    $logColor = if ($overallSuccess) { "Green" } else { "Yellow" }
+
+    Write-Host ("{0,-35} | TLS 1.3: {1,-10} | HTTP/3: {2,-10}" -f $domain, $tlsStatus, $http3Status) -ForegroundColor $logColor
+
+    $results.Add([PSCustomObject]@{
+        Domain         = $domain
+        ZoneID         = $zoneId
+        TLS_1_3_Status = $tlsStatus
+        HTTP3_Status   = $http3Status
+        Result         = if ($overallSuccess) { "Success" } else { "Partial/Failed" }
+    })
+}
+
+$results | Export-Csv -Path $OutputFile -NoTypeInformation -Encoding utf8
+Write-Host "`n[+] Execution complete! Exported status to: $OutputFile" -ForegroundColor Green
