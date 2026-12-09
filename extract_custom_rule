@@ -1,0 +1,106 @@
+<#
+.SYNOPSIS
+    Fetches all Cloudflare WAF Custom Rules in priority order with actions and expressions.
+.DESCRIPTION
+    Queries the Ruleset Engine entrypoint phase 'http_request_firewall_custom'
+    and exports the full policy configuration to the console, CSV, and JSON.
+#>
+
+# ================= Configuration =================
+$ApiToken = ""  # Requires: Zone.Ruleset (Read) or WAF (Read)
+$ZoneId   = ""                 # e.g., "d41d8cd98f00b204e9800998ecf8427e"
+$Phase    = "http_request_firewall_custom"
+# =================================================
+
+$BaseUrl = "https://api.cloudflare.com/client/v4"
+$Headers = @{
+    "Authorization" = "Bearer $ApiToken"
+    "Content-Type"  = "application/json"
+}
+
+if ($ApiToken -eq "YOUR_CLOUDFLARE_API_TOKEN" -or $ZoneId -eq "YOUR_ZONE_ID") {
+    Write-Error "Please update `$ApiToken and `$ZoneId in the script before running."
+    exit 1
+}
+
+$Endpoint = "$BaseUrl/zones/$ZoneId/rulesets/phases/$Phase/entrypoint"
+
+Write-Host "[*] Querying Cloudflare Ruleset API for Zone: $ZoneId..." -ForegroundColor Cyan
+
+try {
+    $response = Invoke-RestMethod -Uri $Endpoint -Method Get -Headers $Headers -ErrorAction Stop
+}
+catch {
+    if ($_.Exception.Response.StatusCode -eq 404) {
+        Write-Warning "No custom ruleset found in phase '$Phase' for Zone ID: $ZoneId."
+        exit 0
+    }
+    Write-Error "API Request Failed: $($_.Exception.Message)"
+    exit 1
+}
+
+$rules = $response.result.rules
+
+if (-not $rules -or $rules.Count -eq 0) {
+    Write-Host "[*] No custom rules found in this phase." -ForegroundColor Yellow
+    exit 0
+}
+
+Write-Host "[+] Successfully retrieved $($rules.Count) rules in execution precedence.`n" -ForegroundColor Green
+
+$auditList = [System.Collections.Generic.List[PSCustomObject]]::new()
+$priority = 1
+
+foreach ($rule in $rules) {
+    # Determine detailed action behavior (especially for skip rules)
+    $action = $rule.action
+    if ($action -eq "skip") {
+        $params = $rule.action_parameters
+        $skipDetails = @()
+        if ($params.rulesets) { $skipDetails += "rulesets: $($params.rulesets -join ', ')" }
+        if ($params.phases)   { $skipDetails += "phases: $($params.phases -join ', ')" }
+        if ($params.rules)    { $skipDetails += "rules: $($params.rules -join ', ')" }
+        if ($params.products) { $skipDetails += "products: $($params.products -join ', ')" }
+        
+        if ($skipDetails.Count -gt 0) {
+            $action = "skip ($($skipDetails -join '; '))"
+        } else {
+            $action = "skip (all remaining custom rules)"
+        }
+    }
+
+    $status = if ($rule.enabled -ne $false) { "Active" } else { "Disabled" }
+    $desc = if ($rule.description) { $rule.description } else { "<No Name/Description>" }
+
+    $ruleItem = [PSCustomObject]@{
+        Priority   = $priority
+        ID         = $rule.id
+        Status     = $status
+        Action     = $action
+        Name       = $desc
+        Expression = $rule.expression
+    }
+
+    $auditList.Add($ruleItem)
+
+    # Console display output
+    $statusColor = if ($status -eq "Active") { "Green" } else { "DarkGray" }
+    Write-Host ("{0,2}. [{1}] {2}" -f $priority, $status, $desc) -ForegroundColor $statusColor
+    Write-Host "    Action:     $action" -ForegroundColor Yellow
+    Write-Host "    Rule ID:    $($rule.id)" -ForegroundColor Gray
+    
+    $truncatedExp = if ($rule.expression.Length -gt 110) { $rule.expression.Substring(0, 110) + "..." } else { $rule.expression }
+    Write-Host "    Expression: $truncatedExp`n" -ForegroundColor DarkCyan
+
+    $priority++
+}
+
+# Export to CSV
+$csvPath = "waf_custom_rules.csv"
+$auditList | Export-Csv -Path $csvPath -NoTypeInformation -Encoding utf8
+Write-Host "[+] Exported formatted table to: $csvPath" -ForegroundColor Green
+
+# Export to JSON
+$jsonPath = "waf_custom_rules.json"
+$rules | ConvertTo-Json -Depth 10 | Set-Content -Path $jsonPath -Encoding utf8
+Write-Host "[+] Exported raw JSON ruleset to: $jsonPath" -ForegroundColor Green
