@@ -1,0 +1,306 @@
+<#
+.SYNOPSIS
+    Parallel TLS certificate chain scanner that flags Intermediate or Root CAs using ECDSA P-256
+    (secp256r1 / prime256v1) with live color-coded progress and automatic CSV export.
+.EXAMPLE
+    .\p256.ps1 -CsvFile ".\domains.csv" -ColumnName "RecordName"
+.EXAMPLE
+    .\p256.ps1 -CsvFile ".\domains.csv" -ColumnName "RecordName" -ThrottleLimit 20 -ExportCsv ".\p256_results.csv"
+#>
+
+[CmdletBinding()]
+param (
+    [string[]]$Domains,
+    [string]$InputFile,
+    [string]$CsvFile,
+    [string]$ColumnName = "Domain",
+    [int]$Port = 443,
+    [int]$TimeoutMs = 5000,
+    [int]$ThrottleLimit = 10,
+    [string]$ExportCsv = ".\p256_cert_audit_$(Get-Date -Format 'yyyyMMdd_HHmmss').csv"
+)
+
+# Build target domain list
+$TargetList = [System.Collections.Generic.List[string]]::new()
+
+if ($Domains) {
+    foreach ($d in $Domains) {
+        if (-not [string]::IsNullOrWhiteSpace($d)) { $TargetList.Add($d.Trim()) }
+    }
+}
+
+if ($InputFile) {
+    if (-not (Test-Path -Path $InputFile)) { throw "Input file not found: $InputFile" }
+    Get-Content -Path $InputFile | ForEach-Object {
+        $line = $_.Trim()
+        if ($line -and $line -notmatch '^#') { $TargetList.Add($line) }
+    }
+}
+
+if ($CsvFile) {
+    if (-not (Test-Path -Path $CsvFile)) { throw "CSV file not found: $CsvFile" }
+    $CsvData = @(Import-Csv -Path $CsvFile)
+    if ($CsvData.Count -eq 0) { throw "CSV file is empty: $CsvFile" }
+    if ($CsvData[0].PSObject.Properties.Name -notcontains $ColumnName) {
+        throw "Column '$ColumnName' not found in '$CsvFile'. Available columns: $($CsvData[0].PSObject.Properties.Name -join ', ')"
+    }
+    foreach ($row in $CsvData) {
+        $val = $row.$ColumnName
+        if (-not [string]::IsNullOrWhiteSpace($val)) {
+            $TargetList.Add($val.ToString().Trim())
+        }
+    }
+}
+
+$UniqueTargets = @($TargetList | Select-Object -Unique)
+$Total = $UniqueTargets.Count
+if ($Total -eq 0) {
+    Write-Warning "No domains supplied. Use -CsvFile, -InputFile, or -Domains."
+    return
+}
+
+# Build TLS 1.2 + TLS 1.3 protocol flags safely across PS 5.1 and PS 7+
+$TlsProtocols = [System.Security.Authentication.SslProtocols]::Tls12
+if ([Enum]::GetNames([System.Security.Authentication.SslProtocols]) -contains 'Tls13') {
+    $TlsProtocols = $TlsProtocols -bor [System.Security.Authentication.SslProtocols]::Tls13
+}
+
+Write-Host "Starting parallel P-256 CA scan for $Total unique domain(s) (Concurrency: $ThrottleLimit)..." -ForegroundColor Cyan
+
+# Worker scriptblock executed inside each runspace
+$WorkerScript = {
+    param ($Entry, $DefaultPort, $TimeoutMs, $TlsProtocols)
+
+    $OidEcPublicKey = "1.2.840.10045.2.1"
+    $OidP256        = "1.2.840.10045.3.1.7"
+    $DerP256Hex     = "06-08-2A-86-48-CE-3D-03-01-07"
+
+    function Get-CertKeyDetails {
+        param ([System.Security.Cryptography.X509Certificates.X509Certificate2]$Cert)
+
+        $keyOid   = $Cert.PublicKey.Oid.Value
+        $keyAlgo  = $Cert.PublicKey.Oid.FriendlyName
+        $curveOid = ""
+        $curve    = ""
+        $isP256   = $false
+
+        if ($keyOid -eq $OidEcPublicKey) {
+            $keyAlgo = "ECDSA"
+            try {
+                $ecdsa = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPublicKey($Cert)
+                if ($ecdsa) {
+                    $params   = $ecdsa.ExportParameters($false)
+                    $curveOid = $params.Curve.Oid.Value
+                    $curve    = if ($params.Curve.Oid.FriendlyName) { $params.Curve.Oid.FriendlyName } else { $curveOid }
+                    $ecdsa.Dispose()
+                }
+            } catch { }
+
+            if (-not $curveOid -and $Cert.PublicKey.EncodedParameters.RawData) {
+                $hex = [System.BitConverter]::ToString($Cert.PublicKey.EncodedParameters.RawData)
+                if ($hex -eq $DerP256Hex) {
+                    $curveOid = $OidP256
+                    $curve    = "nistP256 (secp256r1)"
+                } else {
+                    $curve = $Cert.PublicKey.EncodedParameters.Format($false).Trim()
+                }
+            }
+
+            if ($curveOid -eq $OidP256 -or $curve -match "256|secp256r1|prime256v1") {
+                $isP256 = $true
+            }
+        } else {
+            try {
+                $rsa = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($Cert)
+                if ($rsa) {
+                    $keyAlgo = "RSA"
+                    $curve   = "$($rsa.KeySize)-bit"
+                    $rsa.Dispose()
+                } else {
+                    $curve = "$($Cert.PublicKey.Key.KeySize)-bit"
+                }
+            } catch {
+                $curve = "Unknown"
+            }
+        }
+
+        return [PSCustomObject]@{
+            Algorithm   = $keyAlgo
+            CurveOrSize = $curve
+            IsP256      = $isP256
+        }
+    }
+
+    $CleanEntry = ($Entry -replace '^https?://', '' -split '/')[0]
+    $TargetHost = $CleanEntry
+    $TargetPort = $DefaultPort
+
+    if ($CleanEntry -match '^([^:]+):(\d+)$') {
+        $TargetHost = $Matches[1]
+        $TargetPort = [int]$Matches[2]
+    }
+
+    $TcpClient = $null
+    $SslStream = $null
+    $Chain     = $null
+    $LeafCert  = $null
+
+    try {
+        $TcpClient = [System.Net.Sockets.TcpClient]::new()
+        $ConnectTask = $TcpClient.ConnectAsync($TargetHost, $TargetPort)
+        if (-not $ConnectTask.Wait($TimeoutMs)) {
+            throw "TCP connection timed out after ${TimeoutMs}ms"
+        }
+
+        # Stateless callback to avoid cross-thread closure issues in RunspacePool
+        $Callback = [System.Net.Security.RemoteCertificateValidationCallback]{ param($s, $c, $ch, $e) return $true }
+        $SslStream = [System.Net.Security.SslStream]::new($TcpClient.GetStream(), $false, $Callback)
+        $SslStream.ReadTimeout  = $TimeoutMs
+        $SslStream.WriteTimeout = $TimeoutMs
+        $SslStream.AuthenticateAsClient($TargetHost, $null, $TlsProtocols, $false)
+
+        if (-not $SslStream.RemoteCertificate) {
+            throw "No certificate returned by server"
+        }
+
+        $LeafCert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($SslStream.RemoteCertificate)
+        $Chain = [System.Security.Cryptography.X509Certificates.X509Chain]::new()
+        $Chain.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
+        $null = $Chain.Build($LeafCert)
+
+        $TotalElements = $Chain.ChainElements.Count
+        $P256CaFound   = $false
+        $P256LeafFound = $false
+        $AffectedCAs   = @()
+        $ChainSummary  = @()
+
+        for ($i = 0; $i -lt $TotalElements; $i++) {
+            $Elem = $Chain.ChainElements[$i].Certificate
+            $Role = if ($i -eq 0) { "Leaf" } elseif ($i -eq ($TotalElements - 1)) { "Root" } else { "Intermediate" }
+            $Key  = Get-CertKeyDetails -Cert $Elem
+
+            $CN = if ($Elem.Subject -match 'CN=([^,]+)') { $Matches[1] } else { $Elem.Subject }
+            $ChainSummary += "$Role`: $CN [$($Key.Algorithm) $($Key.CurveOrSize)]"
+
+            if ($Key.IsP256) {
+                if ($Role -eq "Leaf") {
+                    $P256LeafFound = $true
+                } else {
+                    $P256CaFound = $true
+                    $AffectedCAs += "$Role ($CN)"
+                }
+            }
+        }
+
+        $Status = if ($P256CaFound) {
+            "FLAGGED_CA_P256"
+        } elseif ($P256LeafFound) {
+            "LEAF_P256_ONLY"
+        } else {
+            "OK"
+        }
+
+        return [PSCustomObject]@{
+            Domain       = $TargetHost
+            Port         = $TargetPort
+            Status       = $Status
+            AffectedCAs  = ($AffectedCAs -join "; ")
+            LeafNotAfter = $LeafCert.NotAfter.ToString("yyyy-MM-dd")
+            FullChain    = ($ChainSummary -join " -> ")
+            Error        = ""
+        }
+    }
+    catch {
+        return [PSCustomObject]@{
+            Domain       = $TargetHost
+            Port         = $TargetPort
+            Status       = "ERROR"
+            AffectedCAs  = ""
+            LeafNotAfter = ""
+            FullChain    = ""
+            Error        = $_.Exception.Message
+        }
+    }
+    finally {
+        if ($Chain)     { $Chain.Dispose() }
+        if ($LeafCert)  { $LeafCert.Dispose() }
+        if ($SslStream) { $SslStream.Dispose() }
+        if ($TcpClient) { $TcpClient.Dispose() }
+    }
+}
+
+# Initialize RunspacePool
+$RunspacePool = [RunspaceFactory]::CreateRunspacePool(1, $ThrottleLimit)
+$RunspacePool.Open()
+
+$Jobs = [System.Collections.Generic.List[PSCustomObject]]::new()
+
+foreach ($Entry in $UniqueTargets) {
+    $PS = [PowerShell]::Create()
+    $PS.RunspacePool = $RunspacePool
+    $null = $PS.AddScript($WorkerScript).AddArgument($Entry).AddArgument($Port).AddArgument($TimeoutMs).AddArgument($TlsProtocols)
+
+    $Jobs.Add([PSCustomObject]@{
+        PowerShell = $PS
+        Handle     = $PS.BeginInvoke()
+        Completed  = $false
+    })
+}
+
+# Poll jobs and print live color-coded progress as each domain finishes
+$Results   = [System.Collections.Generic.List[PSCustomObject]]::new()
+$Completed = 0
+
+while ($Completed -lt $Total) {
+    foreach ($Job in $Jobs) {
+        if (-not $Job.Completed -and $Job.Handle.IsCompleted) {
+            $Res = $Job.PowerShell.EndInvoke($Job.Handle)
+            $Job.PowerShell.Dispose()
+            $Job.Completed = $true
+            $Completed++
+
+            if ($Res) {
+                $Item = $Res[0]
+                $Results.Add($Item)
+
+                $Color = switch ($Item.Status) {
+                    "FLAGGED_CA_P256" { "Red" }
+                    "LEAF_P256_ONLY"  { "Yellow" }
+                    "OK"              { "Green" }
+                    default           { "DarkYellow" }
+                }
+
+                $Detail = if ($Item.AffectedCAs) {
+                    " | CA: $($Item.AffectedCAs)"
+                } elseif ($Item.Error) {
+                    " | $($Item.Error)"
+                } else {
+                    ""
+                }
+
+                Write-Host ("[{0}/{1}] {2,-40} -> {3}{4}" -f $Completed, $Total, $Item.Domain, $Item.Status, $Detail) -ForegroundColor $Color
+            }
+        }
+    }
+    Start-Sleep -Milliseconds 100
+}
+
+$RunspacePool.Close()
+$RunspacePool.Dispose()
+
+# Summary counts
+$FlaggedCount = @($Results | Where-Object { $_.Status -eq "FLAGGED_CA_P256" }).Count
+$LeafCount    = @($Results | Where-Object { $_.Status -eq "LEAF_P256_ONLY" }).Count
+$OkCount      = @($Results | Where-Object { $_.Status -eq "OK" }).Count
+$ErrCount     = @($Results | Where-Object { $_.Status -eq "ERROR" }).Count
+
+Write-Host "`n--- Scan Summary ---" -ForegroundColor Cyan
+Write-Host "Total Scanned   : $Total"
+Write-Host "FLAGGED_CA_P256 : $FlaggedCount" -ForegroundColor Red
+Write-Host "LEAF_P256_ONLY  : $LeafCount"    -ForegroundColor Yellow
+Write-Host "OK              : $OkCount"      -ForegroundColor Green
+Write-Host "ERROR           : $ErrCount"     -ForegroundColor DarkYellow
+
+# Save results to CSV
+$Results | Sort-Object Status, Domain | Export-Csv -Path $ExportCsv -NoTypeInformation -Encoding UTF8
+Write-Host "`nSaved $($Results.Count) results to: $ExportCsv" -ForegroundColor Cyan
